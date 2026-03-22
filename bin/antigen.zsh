@@ -580,6 +580,27 @@ antigen () {
     fi
   done
 }
+zmodload zsh/datetime
+ANTIGEN_DEBUG_LOG=${ANTIGEN_DEBUG_LOG:-${ADOTDIR:-$HOME/.antigen}/debug.log}
+LOG () {
+  local PREFIX="[LOG][${EPOCHREALTIME}]"
+  echo "${PREFIX} ${funcfiletrace[1]}\n${PREFIX} $@" >> $ANTIGEN_DEBUG_LOG
+}
+
+ERR () {
+  local PREFIX="[ERR][${EPOCHREALTIME}]"
+  echo "${PREFIX} ${funcfiletrace[1]}\n${PREFIX} $@" >> $ANTIGEN_DEBUG_LOG
+}
+
+WARN () {
+  local PREFIX="[WRN][${EPOCHREALTIME}]"
+  echo "${PREFIX} ${funcfiletrace[1]}\n${PREFIX} $@" >> $ANTIGEN_DEBUG_LOG
+}
+
+TRACE () {
+  local PREFIX="[TRA][${EPOCHREALTIME}]"
+  echo "${PREFIX} ${funcfiletrace[1]}\n${PREFIX} $@\n${PREFIX} ${(j:\n:)funcstack}" >> $ANTIGEN_DEBUG_LOG
+}
 # Usage:
 #   -antigen-parse-args output_assoc_arr <args...>
 -antigen-parse-args () {
@@ -1657,6 +1678,8 @@ antigen-ext-init () {
   # Default lock path.
   -antigen-set-default ANTIGEN_LOCK $ADOTDIR/.lock
   typeset -g _ANTIGEN_LOCK_PROCESS=false
+  typeset -g _ANTIGEN_LOCK_OWNER=''
+  typeset -g _ANTIGEN_LOCK_WAITED=false
   
   # Use env variable to determine if we should load this extension
   -antigen-set-default ANTIGEN_MUTEX true
@@ -1669,33 +1692,90 @@ antigen-ext-init () {
   return 1;
 }
 
--antigen-lock-execute () {
-  # Hook antigen command in order to check/create a lock file.
-  # This hook is only run once then releases itself.
-  antigen-lock () {
-    LOG "antigen-lock called"
-    # If there is a lock set up then we won't process anything.
-    if [[ -f $ANTIGEN_LOCK ]]; then
-      # Set up flag do the message is not repeated for each antigen-* command
-      [[ $_ANTIGEN_LOCK_PROCESS == false ]] && printf "Antigen: Another process in running.\n"
-      _ANTIGEN_LOCK_PROCESS=true
-      # Do not further process hooks. For this hook to properly work it
-      # should be registered first.
-      return -1
+-antigen-lock-owner-alive () {
+  local owner="$1"
+  [[ -n "$owner" && "$owner" == <-> ]] || return 1
+  kill -0 "$owner" 2> /dev/null
+}
+
+-antigen-lock-read-owner () {
+  local owner=''
+  [[ -f "$ANTIGEN_LOCK" ]] || return 1
+  IFS= read -r owner < "$ANTIGEN_LOCK" || return 1
+  print -r -- "$owner"
+}
+
+-antigen-lock-take () {
+  local owner="$$"
+
+  setopt localoptions noclobber
+  print -r -- "$owner" > "$ANTIGEN_LOCK" 2> /dev/null || return 1
+
+  _ANTIGEN_LOCK_OWNER="$owner"
+  return 0
+}
+
+-antigen-lock-acquire () {
+  local owner="$$"
+  local waited=false
+
+  if [[ "$_ANTIGEN_LOCK_OWNER" == "$owner" ]]; then
+    return 0
+  fi
+
+  while true; do
+    if -antigen-lock-take; then
+      _ANTIGEN_LOCK_WAITED=$waited
+      return 0
     fi
 
-    WARN "Creating antigen-lock file at $ANTIGEN_LOCK"
-    touch $ANTIGEN_LOCK
-  }
-  antigen-add-hook antigen antigen-lock pre once
+    local current_owner=$(-antigen-lock-read-owner 2> /dev/null)
+    if [[ -z "$current_owner" ]]; then
+      rm -f -- "$ANTIGEN_LOCK" 2> /dev/null
+      continue
+    fi
 
-  # Hook antigen-apply in order to release .lock file.
-  antigen-apply-lock () {
-    WARN "Freeing antigen-lock file at $ANTIGEN_LOCK"
-    unset _ANTIGEN_LOCK_PROCESS
-    rm -f $ANTIGEN_LOCK &> /dev/null
+    if [[ "$current_owner" == "$owner" ]]; then
+      _ANTIGEN_LOCK_OWNER="$owner"
+      return 0
+    fi
+
+    if ! -antigen-lock-owner-alive "$current_owner"; then
+      rm -f -- "$ANTIGEN_LOCK" 2> /dev/null
+      continue
+    fi
+
+    [[ $_ANTIGEN_LOCK_PROCESS == false ]] && printf "Antigen: Another process in running.\n"
+    _ANTIGEN_LOCK_PROCESS=true
+    waited=true
+    sleep 0.05
+  done
+}
+
+-antigen-lock-release () {
+  local owner="$$"
+  local current_owner=$(-antigen-lock-read-owner 2> /dev/null)
+
+  WARN "Freeing antigen-lock file at $ANTIGEN_LOCK"
+
+  if [[ "$_ANTIGEN_LOCK_OWNER" == "$owner" && ( -z "$current_owner" || "$current_owner" == "$owner" ) ]]; then
+    rm -f -- "$ANTIGEN_LOCK" &> /dev/null
+  fi
+
+  _ANTIGEN_LOCK_OWNER=''
+  _ANTIGEN_LOCK_PROCESS=false
+  _ANTIGEN_LOCK_WAITED=false
+}
+
+-antigen-lock-execute () {
+  # Hook antigen-apply in order to serialize shared cache work.
+  antigen-lock () {
+    LOG "antigen-lock called"
+    if ! -antigen-lock-acquire; then
+      return -1
+    fi
   }
-  antigen-add-hook antigen-apply antigen-apply-lock post once
+  antigen-add-hook antigen-apply antigen-lock pre
 }
 # Initialize parallel lib
 -antigen-parallel-init () {
@@ -1785,6 +1865,10 @@ antigen-ext-init () {
 typeset -ga _ZCACHE_BUNDLE_SOURCE _ZCACHE_CAPTURE_BUNDLE
 typeset -g _ZCACHE_CAPTURE_PREFIX
 
+-antigen-cache-lock-enabled () {
+  [[ ${_ANTIGEN_EXTENSIONS[(I)lock]} -ne 0 ]]
+}
+
 # Generates cache from listed bundles.
 #
 # Iterates over _ANTIGEN_BUNDLE_RECORD and join all needed sources into one,
@@ -1800,6 +1884,9 @@ typeset -g _ZCACHE_CAPTURE_PREFIX
 #   Nothing. Generates ANTIGEN_CACHE
 -antigen-cache-generate () {
   local -aU _fpath _PATH _sources
+  local cache_tmp="${ANTIGEN_CACHE}.tmp.$$"
+  local cache_zwc_tmp="${ANTIGEN_CACHE}.tmp.$$.zwc"
+  local rsrc_tmp="${ANTIGEN_RSRC}.tmp.$$"
   local record
 
   LOG "Gonna generate cache for $_ZCACHE_BUNDLE_SOURCE"
@@ -1823,7 +1910,7 @@ typeset -g _ZCACHE_CAPTURE_PREFIX
     fi
   done
 
-cat > $ANTIGEN_CACHE <<EOC
+cat > "$cache_tmp" <<EOC
 #-- START ZCACHE GENERATED FILE
 #-- GENERATED: $(date)
 #-- ANTIGEN develop
@@ -1857,18 +1944,42 @@ typeset -g _ANTIGEN_THEME; _ANTIGEN_THEME='$_ANTIGEN_THEME'
 #-- END ZCACHE GENERATED FILE
 EOC
 
-  { zcompile "$ANTIGEN_CACHE" } &!
+  mv -f "$cache_tmp" "$ANTIGEN_CACHE" || {
+    rm -f -- "$cache_tmp" 2> /dev/null
+    return 1
+  }
+
+  zcompile "$cache_zwc_tmp" "$ANTIGEN_CACHE" || {
+    rm -f -- "$cache_zwc_tmp" 2> /dev/null
+    return 1
+  }
+  mv -f "$cache_zwc_tmp" "$ANTIGEN_CACHE.zwc" || {
+    rm -f -- "$cache_zwc_tmp" 2> /dev/null
+    return 1
+  }
 
   # Compile config files, if any
   LOG "CHECK_FILES $ANTIGEN_CHECK_FILES"
+  if [[ $ANTIGEN_AUTO_CONFIG == true && -n $ANTIGEN_CHECK_FILES ]]; then
+    print -r -- ${(j:\n:)ANTIGEN_CHECK_FILES} >! "$rsrc_tmp" || {
+      rm -f -- "$rsrc_tmp" 2> /dev/null
+      return 1
+    }
+    mv -f "$rsrc_tmp" "$ANTIGEN_RSRC" || {
+      rm -f -- "$rsrc_tmp" 2> /dev/null
+      return 1
+    }
+  else
+    rm -f -- "$rsrc_tmp" 2> /dev/null
+  fi
+
   [[ $ANTIGEN_AUTO_CONFIG == true && -n $ANTIGEN_CHECK_FILES ]] && {
-    echo ${(j:\n:)ANTIGEN_CHECK_FILES} >! "$ANTIGEN_RSRC"
     for rsrc in $ANTIGEN_CHECK_FILES; do
       zcompile $rsrc
     done
   } &!
 
-  return true
+  return 0
 }
 
 # Initializes caching mechanism.
@@ -1905,6 +2016,8 @@ EOC
 -antigen-cache-execute () {
   # Main function. Deferred antigen-apply.
   antigen-apply-cached () {
+    local ret=0
+
     # TRACE "APPLYING CACHE" EXT
     # Auto determine check_files
     # There always should be 5 steps from original source as the correct way is to use
@@ -1921,9 +2034,14 @@ EOC
       fi
     fi
 
-    # Generate and compile cache
-    -antigen-cache-generate
-    [[ -f "$ANTIGEN_CACHE" ]] && source "$ANTIGEN_CACHE";
+    if [[ $_ANTIGEN_LOCK_WAITED == true && -f "$ANTIGEN_CACHE" ]]; then
+      source "$ANTIGEN_CACHE" || ret=$?
+    else
+      -antigen-cache-generate || ret=$?
+      if (( ret == 0 )) && [[ -f "$ANTIGEN_CACHE" ]]; then
+        source "$ANTIGEN_CACHE" || ret=$?
+      fi
+    fi
 
     # Commented out in order to have a working `cache-gen` command
     #unset _ZCACHE_BUNDLE_SOURCE
@@ -1933,6 +2051,9 @@ EOC
     antigen-remove-hook -antigen-load-env-cached
     antigen-remove-hook -antigen-load-source-cached
     antigen-remove-hook antigen-bundle-cached
+
+    -antigen-cache-lock-enabled && -antigen-lock-release
+    return $ret
   }
   
   antigen-add-hook antigen-apply antigen-apply-cached post once
@@ -1983,7 +2104,13 @@ EOC
 # Returns
 #   Nothing
 antigen-cache-gen () {
-  -antigen-cache-generate
+  local ret=0
+
+  -antigen-cache-lock-enabled && ! -antigen-lock-acquire && return 1
+  -antigen-cache-generate || ret=$?
+  -antigen-cache-lock-enabled && -antigen-lock-release
+
+  return $ret
 }
 #compdef _antigen
 # Setup antigen's autocompletion
