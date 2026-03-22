@@ -13,6 +13,7 @@ export ANTIGEN_AUTO_CONFIG=false
 export ANTIGEN_RSRC=$ADOTDIR/.resources
 export _ANTIGEN_WARN_DUPLICATES=false
 export _ANTIGEN_INTERACTIVE=true
+export TESTROOT=${ZDOTDIR:-${0:A:h}}
 
 # Comment/uncomment this line to be able to see detailed debug logs on
 # the tests output (tests naturally will fail)
@@ -36,7 +37,7 @@ PLUGIN_DIR="$TESTDIR/test-plugin"
   echo 'PS1=">"' > "$PLUGIN_DIR"/arrow.zsh-theme
 
   {
-      pg init
+      pg init -q
       pg config user.name 'test'
       pg config user.email 'test@test.test'
       pg add .
@@ -62,7 +63,7 @@ PLUGIN_DIR2="$TESTDIR/test-plugin2"
   echo 'alias unsourced-alias="echo unsourced-alias"' > "$PLUGIN_DIR2"/aliases.zsh
 
   {
-      pg2 init
+      pg2 init -q
       pg2 config user.name 'test'
       pg2 config user.email 'test@test.test'
       pg2 add .
@@ -83,7 +84,7 @@ PLUGIN_DIR3="$TESTDIR/test-plugin3"
   chmod u+x "$PLUGIN_DIR3"/hr-plugin
 
   {
-      pg3 init
+      pg3 init -q
       pg3 config user.name 'test'
       pg3 config user.email 'test@test.test'
       pg3 add .
@@ -108,7 +109,7 @@ PLUGIN_DIR5="$TESTDIR/test-plugin5"
   alias pg3='git --git-dir "$PLUGIN_DIR5/.git" --work-tree "$PLUGIN_DIR5"'
 
   {
-      pg3 init
+      pg3 init -q
       pg3 config user.name 'test'
       pg3 config user.email 'test@test.test'
       

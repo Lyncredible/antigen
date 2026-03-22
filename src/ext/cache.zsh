@@ -1,6 +1,10 @@
 typeset -ga _ZCACHE_BUNDLE_SOURCE _ZCACHE_CAPTURE_BUNDLE
 typeset -g _ZCACHE_CAPTURE_PREFIX
 
+-antigen-cache-lock-enabled () {
+  [[ ${_ANTIGEN_EXTENSIONS[(I)lock]} -ne 0 ]]
+}
+
 # Generates cache from listed bundles.
 #
 # Iterates over _ANTIGEN_BUNDLE_RECORD and join all needed sources into one,
@@ -16,6 +20,9 @@ typeset -g _ZCACHE_CAPTURE_PREFIX
 #   Nothing. Generates ANTIGEN_CACHE
 -antigen-cache-generate () {
   local -aU _fpath _PATH _sources
+  local cache_tmp="${ANTIGEN_CACHE}.tmp.$$"
+  local cache_zwc_tmp="${ANTIGEN_CACHE}.tmp.$$.zwc"
+  local rsrc_tmp="${ANTIGEN_RSRC}.tmp.$$"
   local record
 
   LOG "Gonna generate cache for $_ZCACHE_BUNDLE_SOURCE"
@@ -39,7 +46,7 @@ typeset -g _ZCACHE_CAPTURE_PREFIX
     fi
   done
 
-cat > $ANTIGEN_CACHE <<EOC
+cat > "$cache_tmp" <<EOC
 #-- START ZCACHE GENERATED FILE
 #-- GENERATED: $(date)
 #-- ANTIGEN {{ANTIGEN_VERSION}}
@@ -73,18 +80,42 @@ typeset -g _ANTIGEN_THEME; _ANTIGEN_THEME='$_ANTIGEN_THEME'
 #-- END ZCACHE GENERATED FILE
 EOC
 
-  { zcompile "$ANTIGEN_CACHE" } &!
+  mv -f "$cache_tmp" "$ANTIGEN_CACHE" || {
+    rm -f -- "$cache_tmp" 2> /dev/null
+    return 1
+  }
+
+  zcompile "$cache_zwc_tmp" "$ANTIGEN_CACHE" || {
+    rm -f -- "$cache_zwc_tmp" 2> /dev/null
+    return 1
+  }
+  mv -f "$cache_zwc_tmp" "$ANTIGEN_CACHE.zwc" || {
+    rm -f -- "$cache_zwc_tmp" 2> /dev/null
+    return 1
+  }
 
   # Compile config files, if any
   LOG "CHECK_FILES $ANTIGEN_CHECK_FILES"
+  if [[ $ANTIGEN_AUTO_CONFIG == true && -n $ANTIGEN_CHECK_FILES ]]; then
+    print -r -- ${(j:\n:)ANTIGEN_CHECK_FILES} >! "$rsrc_tmp" || {
+      rm -f -- "$rsrc_tmp" 2> /dev/null
+      return 1
+    }
+    mv -f "$rsrc_tmp" "$ANTIGEN_RSRC" || {
+      rm -f -- "$rsrc_tmp" 2> /dev/null
+      return 1
+    }
+  else
+    rm -f -- "$rsrc_tmp" 2> /dev/null
+  fi
+
   [[ $ANTIGEN_AUTO_CONFIG == true && -n $ANTIGEN_CHECK_FILES ]] && {
-    echo ${(j:\n:)ANTIGEN_CHECK_FILES} >! "$ANTIGEN_RSRC"
     for rsrc in $ANTIGEN_CHECK_FILES; do
       zcompile $rsrc
     done
   } &!
 
-  return true
+  return 0
 }
 
 # Initializes caching mechanism.
@@ -121,6 +152,8 @@ EOC
 -antigen-cache-execute () {
   # Main function. Deferred antigen-apply.
   antigen-apply-cached () {
+    local ret=0
+
     # TRACE "APPLYING CACHE" EXT
     # Auto determine check_files
     # There always should be 5 steps from original source as the correct way is to use
@@ -137,9 +170,14 @@ EOC
       fi
     fi
 
-    # Generate and compile cache
-    -antigen-cache-generate
-    [[ -f "$ANTIGEN_CACHE" ]] && source "$ANTIGEN_CACHE";
+    if [[ $_ANTIGEN_LOCK_WAITED == true && -f "$ANTIGEN_CACHE" ]]; then
+      source "$ANTIGEN_CACHE" || ret=$?
+    else
+      -antigen-cache-generate || ret=$?
+      if (( ret == 0 )) && [[ -f "$ANTIGEN_CACHE" ]]; then
+        source "$ANTIGEN_CACHE" || ret=$?
+      fi
+    fi
 
     # Commented out in order to have a working `cache-gen` command
     #unset _ZCACHE_BUNDLE_SOURCE
@@ -149,6 +187,9 @@ EOC
     antigen-remove-hook -antigen-load-env-cached
     antigen-remove-hook -antigen-load-source-cached
     antigen-remove-hook antigen-bundle-cached
+
+    -antigen-cache-lock-enabled && -antigen-lock-release
+    return $ret
   }
   
   antigen-add-hook antigen-apply antigen-apply-cached post once
@@ -199,5 +240,11 @@ EOC
 # Returns
 #   Nothing
 antigen-cache-gen () {
-  -antigen-cache-generate
+  local ret=0
+
+  -antigen-cache-lock-enabled && ! -antigen-lock-acquire && return 1
+  -antigen-cache-generate || ret=$?
+  -antigen-cache-lock-enabled && -antigen-lock-release
+
+  return $ret
 }
